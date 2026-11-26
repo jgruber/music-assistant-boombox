@@ -241,18 +241,20 @@ async def extract_stream_format(
             "youtube": {
                 "skip": ["translated_subs", "dash"],
                 "player_client": (
-                    # tv_simply yields the same opus/m4a tiers as web_music
-                    # (verified against the same video id: itag 249/250/251 opus
-                    # + itag 140 m4a). Prefer it because — as of 2026-11-01 —
-                    # googlevideo's CDN started 403-ing naked GETs against
-                    # web_music/mweb/android_music/web stream URLs; only a
-                    # specific chunked Range request gets 206, and ffmpeg's
-                    # default sequential GET can't satisfy that. tv_simply URLs
-                    # still accept a plain GET and stream through ffmpeg cleanly.
-                    # mweb kept as a last-ditch fallback when PO is unavailable.
-                    ["tv_simply"]
+                    # Cascade of clients whose URLs accept ffmpeg's open-ended
+                    # ``Range: bytes=0-`` request. yt-dlp tries them in order
+                    # until one yields the requested format.
+                    #
+                    # ios_producer (new in yt-dlp 2026.11.23) is the current
+                    # survivor: as of 2026-11-26, googlevideo's CDN started
+                    # 403-ing naked GETs on tv_simply URLs too (the 2026-11-01
+                    # fallback), and ios_producer URLs still accept the plain
+                    # open-ended Range ffmpeg sends by default. tv_simply is
+                    # kept behind it as a soft landing; mweb is a last-ditch
+                    # fallback when a PO token is unavailable.
+                    ["ios_producer", "tv_simply"]
                     if po_token_server_url
-                    else ["tv_simply", "mweb"]
+                    else ["ios_producer", "tv_simply", "mweb"]
                 ),
             },
         }
