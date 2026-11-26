@@ -15,8 +15,10 @@ from __future__ import annotations
 import asyncio
 import importlib
 import logging
+from collections.abc import AsyncGenerator
 from typing import Any, Literal
 
+import aiohttp
 import ytmusicapi
 
 from .constants import QUALITY_FORMAT_SELECTORS, YT_DOMAIN
@@ -206,11 +208,30 @@ def _get_yt_dlp() -> Any:
     return _YT_DLP_MOD
 
 
+# Clients whose URLs accept ffmpeg's open-ended ``Range: bytes=0-`` request,
+# ordered by preference. yt-dlp merges each listed client's format list and
+# then the quality selector picks a format — so when all of them have the
+# same m4a 140, the first one here isn't guaranteed to win; m4a/bestaudio
+# plus this order is what lands on ios_producer today. On a playback-time
+# 403 the stream path re-extracts with later entries in turn, so the order
+# here also defines the fallback cascade.
+#
+# ios_producer (new in yt-dlp 2026.11.23) is the current survivor: as of
+# 2026-11-26, googlevideo's CDN started 403-ing naked GETs on tv_simply
+# URLs too (the 2026-11-01 fallback), and ios_producer URLs still accept
+# the plain open-ended Range ffmpeg sends by default. mweb is a last-ditch
+# fallback kept only for the no-PO-token path.
+_CLIENT_CASCADE_WITH_PO: tuple[str, ...] = ("ios_producer", "tv_simply")
+_CLIENT_CASCADE_NO_PO: tuple[str, ...] = ("ios_producer", "tv_simply", "mweb")
+
+
 async def extract_stream_format(
     video_id: str,
     quality: str = "best",
     po_token_server_url: str | None = None,
     verbose: bool = False,
+    exclude_clients: tuple[str, ...] = (),
+    prefer_client: str | None = None,
 ) -> dict[str, Any]:
     """Resolve the best anonymous audio stream for a videoId.
 
@@ -234,28 +255,29 @@ async def extract_stream_format(
         feature has to be enabled explicitly in ``ydl_opts``.
     """
 
+    cascade = _CLIENT_CASCADE_WITH_PO if po_token_server_url else _CLIENT_CASCADE_NO_PO
+    # When the background probe found a currently-working client, put it at
+    # the head so yt-dlp's format merge gives it a shot before the hardcoded
+    # cascade — important when the probe discovered a new client (e.g. the
+    # next ios_producer-equivalent) that outranks our hardcoded preferences.
+    ordered = (prefer_client, *cascade) if prefer_client else cascade
+    clients: list[str] = []
+    for c in ordered:
+        if c and c not in exclude_clients and c not in clients:
+            clients.append(c)
+    if not clients:
+        raise RuntimeError(
+            f"No player_client left to try for {video_id} "
+            f"(excluded: {', '.join(exclude_clients)})"
+        )
+
     def _run() -> dict[str, Any]:
         yt_dlp = _get_yt_dlp()
         selector_expr = QUALITY_FORMAT_SELECTORS.get(quality, QUALITY_FORMAT_SELECTORS["best"])
         extractor_args: dict[str, Any] = {
             "youtube": {
                 "skip": ["translated_subs", "dash"],
-                "player_client": (
-                    # Cascade of clients whose URLs accept ffmpeg's open-ended
-                    # ``Range: bytes=0-`` request. yt-dlp tries them in order
-                    # until one yields the requested format.
-                    #
-                    # ios_producer (new in yt-dlp 2026.11.23) is the current
-                    # survivor: as of 2026-11-26, googlevideo's CDN started
-                    # 403-ing naked GETs on tv_simply URLs too (the 2026-11-01
-                    # fallback), and ios_producer URLs still accept the plain
-                    # open-ended Range ffmpeg sends by default. tv_simply is
-                    # kept behind it as a soft landing; mweb is a last-ditch
-                    # fallback when a PO token is unavailable.
-                    ["ios_producer", "tv_simply"]
-                    if po_token_server_url
-                    else ["ios_producer", "tv_simply", "mweb"]
-                ),
+                "player_client": list(clients),
             },
         }
         if po_token_server_url:
@@ -283,3 +305,227 @@ async def extract_stream_format(
             return fmt
 
     return await asyncio.to_thread(_run)
+
+
+def picked_client_of(fmt: dict[str, Any]) -> str:
+    """Return the yt-dlp ``player_client`` the format's URL came from, uppercased.
+
+    Googlevideo stream URLs tag which InnerTube client requested them in the
+    ``c=`` query parameter (e.g. ``IOS_PRODUCER``, ``TVHTML5_SIMPLY``).
+    """
+    from urllib.parse import parse_qs, urlparse
+
+    return parse_qs(urlparse(fmt.get("url", "")).query).get("c", ["?"])[0]
+
+
+# 1 MiB read window: big enough that we don't chat with googlevideo over every
+# frame, small enough that a 403 part-way through a long track doesn't lose
+# more than ~1 MiB of buffered bytes to the re-extract-and-resume path.
+_STREAM_CHUNK_BYTES = 1 << 20
+
+
+async def stream_in_chunks(
+    http_session: aiohttp.ClientSession,
+    video_id: str,
+    fmt: dict[str, Any],
+    *,
+    quality: str = "best",
+    po_token_server_url: str | None = None,
+    start_byte: int = 0,
+    prefer_client: str | None = None,
+    logger: logging.Logger | None = None,
+) -> AsyncGenerator[bytes]:
+    """Yield the audio bytes of ``video_id`` with bounded ``Range`` requests.
+
+    Googlevideo's CDN has been toggling whether open-ended ``Range: bytes=N-``
+    gets a 206 or a 403 (see 2026-11-01 and 2026-11-26 incidents in
+    :pypattern:`pot_version_drift_symptoms`). Bounded ranges of the form
+    ``bytes=START-END`` have kept returning 206 across both breaks, so we do
+    the paging ourselves rather than hand the URL to ffmpeg and hope.
+
+    On a 403 (or URL expiry) mid-stream, we re-extract with the next client in
+    :data:`_CLIENT_CASCADE_WITH_PO` / :data:`_CLIENT_CASCADE_NO_PO` and resume
+    at the same byte offset. The m4a container is byte-addressable at any
+    offset within the same codec, so a resume at offset N decodes cleanly.
+
+    :param http_session: MA's shared aiohttp session (``mass.http_session``).
+    :param video_id: The YouTube videoId.
+    :param fmt: The yt-dlp format dict returned by :func:`extract_stream_format`,
+        with ``url`` and the ``c=`` client tag embedded in the URL's query.
+    :param quality: Quality selector key, passed through to re-extracts.
+    :param po_token_server_url: PO Token sidecar URL, passed through to re-extracts.
+    :param start_byte: Byte offset to start the stream at. Callers that have a
+        seek-in-seconds translate the time to bytes themselves (CBR assumption).
+    :param logger: Optional provider logger; a module logger is used otherwise.
+    """
+    log = logger or _LOGGER
+    excluded: set[str] = set()
+    current_fmt = fmt
+    offset = start_byte
+    total: int | None = None
+    # First chunk also tells us the total size via Content-Range, which lets
+    # us tell EOF from "connection dropped mid-chunk".
+    while True:
+        url = current_fmt["url"]
+        end = offset + _STREAM_CHUNK_BYTES - 1
+        headers = {"Range": f"bytes={offset}-{end}"}
+        try:
+            async with http_session.get(url, headers=headers) as resp:
+                if resp.status == 403:
+                    # one of the CDN's "URL still signed, but not for you" cases.
+                    # Re-extract with the next client and resume from this offset.
+                    excluded.add(picked_client_of(current_fmt))
+                    log.warning(
+                        "googlevideo 403 for %s on client %s at byte offset %d; "
+                        "retrying with next player_client (excluded: %s)",
+                        video_id,
+                        picked_client_of(current_fmt),
+                        offset,
+                        ", ".join(sorted(excluded)) or "none",
+                    )
+                    current_fmt = await extract_stream_format(
+                        video_id,
+                        quality=quality,
+                        po_token_server_url=po_token_server_url,
+                        exclude_clients=tuple(excluded),
+                        prefer_client=prefer_client,
+                    )
+                    continue
+                resp.raise_for_status()
+                if total is None:
+                    # Content-Range: bytes 0-1048575/3105990
+                    cr = resp.headers.get("Content-Range", "")
+                    if "/" in cr:
+                        try:
+                            total = int(cr.rsplit("/", 1)[1])
+                        except ValueError:
+                            total = None
+                async for chunk in resp.content.iter_chunked(64 * 1024):
+                    yield chunk
+                    offset += len(chunk)
+        except aiohttp.ClientError:
+            # Network wobble inside a chunk: re-request the same range with a
+            # fresh URL, since the CDN may also have rotated edge servers.
+            log.warning(
+                "chunk fetch failed for %s at byte offset %d; re-extracting",
+                video_id,
+                offset,
+            )
+            excluded.add(picked_client_of(current_fmt))
+            current_fmt = await extract_stream_format(
+                video_id,
+                quality=quality,
+                po_token_server_url=po_token_server_url,
+                exclude_clients=tuple(excluded),
+                prefer_client=prefer_client,
+            )
+            continue
+        if total is not None and offset >= total:
+            return
+
+
+# A well-known public video used solely to probe which player_clients still
+# yield a playable audio format against googlevideo's current CDN rules.
+# Any evergreen, publicly listed music video works; this one is stable across
+# regions and has existed for over a decade. The provider only hits it from
+# the background probe, never from user-facing playback.
+_PROBE_VIDEO_ID = "dQw4w9WgXcQ"
+
+
+async def discover_working_client(
+    po_token_server_url: str | None,
+    *,
+    quality: str = "best",
+    candidates: tuple[str, ...] | None = None,
+    logger: logging.Logger | None = None,
+) -> str | None:
+    """Return the first ``player_client`` whose stream URL plays with plain GET.
+
+    Iterates every anonymous-capable client yt-dlp knows about (keys of
+    :data:`yt_dlp.extractor.youtube._base.INNERTUBE_CLIENTS`, filtered to the
+    ones that don't need auth), tries an extraction for :data:`_PROBE_VIDEO_ID`
+    with each, and asks googlevideo for ``Range: bytes=0-``. Returns the name
+    of the first client that gets a 206, or ``None`` if every candidate fails.
+
+    The caller is expected to cache the result (the probe takes several seconds
+    per candidate, and with 10+ candidates a cold miss is slow).
+
+    :param po_token_server_url: PO token sidecar URL, forwarded to extraction.
+    :param quality: Format selector key, forwarded to extraction.
+    :param candidates: Override the candidate list. When ``None``, every
+        non-auth client yt-dlp exposes is tried, with the known-good cascade
+        (``ios_producer``, ``tv_simply``) first so a healthy system picks a
+        winner on the first try.
+    :param logger: Optional provider logger; a module logger is used otherwise.
+    """
+    import urllib.error
+    import urllib.request
+
+    log = logger or _LOGGER
+    if candidates is None:
+        yt_dlp = _get_yt_dlp()
+        try:
+            all_clients = tuple(
+                name
+                for name, cfg in yt_dlp.extractor.youtube._base.INNERTUBE_CLIENTS.items()
+                if not cfg.get("REQUIRE_AUTH")
+            )
+        except (AttributeError, ImportError):
+            # yt-dlp's internals move; fall back to our hardcoded cascade on break
+            all_clients = _CLIENT_CASCADE_NO_PO
+        # Put known-good ones first so a healthy system finishes in one probe
+        preferred = _CLIENT_CASCADE_WITH_PO if po_token_server_url else _CLIENT_CASCADE_NO_PO
+        ordered: list[str] = [c for c in preferred if c in all_clients]
+        ordered.extend(c for c in all_clients if c not in ordered)
+        candidates = tuple(ordered)
+
+    def _probe_sync(client: str) -> int | str:
+        try:
+            with yt_dlp.YoutubeDL(
+                {
+                    "quiet": True,
+                    "noprogress": True,
+                    "format": QUALITY_FORMAT_SELECTORS.get(quality, "m4a/bestaudio"),
+                    "skip_download": True,
+                    "extractor_args": {
+                        "youtube": {
+                            "skip": ["translated_subs", "dash"],
+                            "player_client": [client],
+                        },
+                        **(
+                            {"youtubepot-bgutilhttp": {"base_url": [po_token_server_url]}}
+                            if po_token_server_url
+                            else {}
+                        ),
+                    },
+                    "remote_components": {"ejs:github"},
+                }
+            ) as ydl:
+                info = ydl.extract_info(
+                    f"{YT_DOMAIN}/watch?v={_PROBE_VIDEO_ID}", download=False
+                )
+        except Exception as err:  # noqa: BLE001 — yt-dlp raises many subclasses
+            return f"extract: {err.__class__.__name__}"
+        url = info.get("url") or ""
+        if not url:
+            return "extract: no url"
+        try:
+            req = urllib.request.Request(url, headers={"Range": "bytes=0-"})
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                return resp.status
+        except urllib.error.HTTPError as err:
+            return err.code
+        except Exception as err:  # noqa: BLE001
+            return f"probe: {err.__class__.__name__}"
+
+    yt_dlp = _get_yt_dlp()
+    for client in candidates:
+        result = await asyncio.to_thread(_probe_sync, client)
+        if isinstance(result, int) and 200 <= result < 300:
+            log.info("player_client probe: %s works (HTTP %s)", client, result)
+            return client
+        log.debug("player_client probe: %s -> %s", client, result)
+    log.warning(
+        "player_client probe: no candidate returned 2xx (tried %s)", ", ".join(candidates)
+    )
+    return None

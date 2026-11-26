@@ -11,9 +11,11 @@ Library sync is intentionally not implemented — anonymous access has no concep
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from collections.abc import AsyncGenerator, Sequence
+from contextlib import suppress
 from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlparse
 
@@ -53,7 +55,9 @@ from .constants import (
 )
 from .helpers import (
     YTMSearchFilter,
+    discover_working_client,
     extract_stream_format,
+    stream_in_chunks,
     ytm_get_album,
     ytm_get_artist,
     ytm_get_artist_albums,
@@ -100,6 +104,17 @@ async def setup(
 
 class YTMusicAnonymous(MusicProvider):
     """YouTube Music provider that mirrors the noize app — no account required."""
+
+    # Learned at boot by the background probe; prepended to the extraction
+    # cascade so new/better clients (released in later yt-dlp versions) auto-
+    # win without a code change. ``None`` = probe hasn't run yet or every
+    # candidate failed, in which case the hardcoded cascade in helpers runs.
+    _preferred_client: str | None = None
+    _client_probe_task: asyncio.Task[None] | None = None
+
+    # How often to re-probe for a working player_client. Short enough to notice
+    # a CDN change within a day without being chatty with googlevideo.
+    _CLIENT_PROBE_INTERVAL_S = 6 * 60 * 60
 
     @property
     def is_streaming_provider(self) -> bool:
@@ -417,19 +432,58 @@ class YTMusicAnonymous(MusicProvider):
                 break
         return out
 
+    # ---------- lifecycle ----------
+
+    async def loaded_in_mass(self) -> None:
+        """Start the background ``player_client`` probe once MA finishes loading us.
+
+        The probe discovers which of yt-dlp's ``INNERTUBE_CLIENTS`` is currently
+        accepted by googlevideo's CDN for a plain open-ended Range GET. We seed
+        :attr:`_preferred_client` with it so the first user playback already uses
+        a working client. Re-runs every :data:`_CLIENT_PROBE_INTERVAL_S` seconds.
+        """
+
+        async def _probe_loop() -> None:
+            while True:
+                try:
+                    picked = await discover_working_client(
+                        self.po_token_server_url or None,
+                        quality=self.quality,
+                        logger=self.logger,
+                    )
+                    if picked:
+                        self._preferred_client = picked
+                except asyncio.CancelledError:
+                    raise
+                except Exception:  # noqa: BLE001 — a probe failure must never kill the provider
+                    self.logger.exception("player_client probe failed; keeping the hardcoded cascade")
+                await asyncio.sleep(self._CLIENT_PROBE_INTERVAL_S)
+
+        self._client_probe_task = asyncio.create_task(
+            _probe_loop(), name=f"ytmusic_anon.{self.instance_id}.client_probe"
+        )
+
+    async def unload(self, is_removed: bool = False) -> None:
+        if self._client_probe_task and not self._client_probe_task.done():
+            self._client_probe_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._client_probe_task
+
     # ---------- streaming ----------
 
     async def get_stream_details(self, item_id: str, media_type: MediaType) -> StreamDetails:
-        """Resolve the bestaudio URL for the given videoId.
+        """Resolve the bestaudio format for the given videoId.
 
-        yt-dlp returns a signed URL that expires (usually within a few hours). The expiry
-        is embedded in the `expire` query parameter — we propagate it so Music Assistant
-        can re-resolve rather than caching a dead URL.
+        Returns a ``StreamType.CUSTOM`` StreamDetails — ``get_audio_stream`` paginates
+        the resolved URL with bounded ``Range`` requests so googlevideo's CDN quirks
+        (open-ended-Range 403s, URL expiry, mid-stream client lockouts) are handled
+        in-provider instead of ending the queue item.
         """
         fmt = await extract_stream_format(
             item_id,
             quality=self.quality,
             po_token_server_url=self.po_token_server_url or None,
+            prefer_client=self._preferred_client,
         )
         url = fmt["url"]
 
@@ -454,12 +508,58 @@ class YTMusicAnonymous(MusicProvider):
             item_id=item_id,
             audio_format=audio_format,
             media_type=MediaType.TRACK,
-            stream_type=StreamType.HTTP,
-            path=url,
+            stream_type=StreamType.CUSTOM,
+            # Seek is approximate (CBR extrapolation from ``abr``); good enough for
+            # m4a/aac 140 which is near-CBR. ``get_audio_stream`` honors the seek.
             can_seek=True,
             allow_seek=True,
             expiration=expiration,
             # YouTube paces delivery to real-time; mark the stream so MA doesn't
             # try to read ahead faster than playback.
             is_realtime=True,
+            # Hand the already-resolved fmt dict to get_audio_stream so the first
+            # chunk fetch doesn't spend another extraction round-trip.
+            data={"fmt": fmt, "abr_kbps": float(fmt.get("abr") or 0)},
         )
+
+    async def get_audio_stream(
+        self, streamdetails: StreamDetails, seek_position: int = 0
+    ) -> AsyncGenerator[bytes]:
+        """Yield the audio bytes of a track, with bounded-Range chunking + retry.
+
+        See :func:`.helpers.stream_in_chunks` for the chunking/retry contract.
+
+        :param streamdetails: The stream details returned by :meth:`get_stream_details`;
+            must carry ``data["fmt"]`` (the initial yt-dlp format dict) and
+            ``data["abr_kbps"]`` (for the CBR seek-position-to-byte translation).
+        :param seek_position: Playback start offset in seconds. Translated to a byte
+            offset using ``abr_kbps``; exact for CBR (m4a 140 is close to CBR).
+        """
+        data = streamdetails.data or {}
+        fmt = data.get("fmt")
+        if not isinstance(fmt, dict):
+            # No fmt handed over — fall back to a fresh extraction. Keeps the
+            # path working for any callers that build StreamDetails elsewhere.
+            fmt = await extract_stream_format(
+                streamdetails.item_id,
+                quality=self.quality,
+                po_token_server_url=self.po_token_server_url or None,
+                prefer_client=self._preferred_client,
+            )
+        start_byte = 0
+        if seek_position > 0:
+            abr_kbps = float(data.get("abr_kbps") or fmt.get("abr") or 0)
+            if abr_kbps > 0:
+                # kbps → bytes/second = kbps * 1000 / 8
+                start_byte = int(seek_position * abr_kbps * 125)
+        async for chunk in stream_in_chunks(
+            self.mass.http_session,
+            streamdetails.item_id,
+            fmt,
+            quality=self.quality,
+            po_token_server_url=self.po_token_server_url or None,
+            start_byte=start_byte,
+            prefer_client=self._preferred_client,
+            logger=self.logger,
+        ):
+            yield chunk
