@@ -15,7 +15,7 @@ from __future__ import annotations
 import asyncio
 import importlib
 import logging
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from typing import Any, Literal
 
 import aiohttp
@@ -337,14 +337,46 @@ async def extract_stream_format(
 
 
 def picked_client_of(fmt: dict[str, Any]) -> str:
-    """Return the yt-dlp ``player_client`` the format's URL came from, uppercased.
+    """Return the googlevideo URL's ``c=`` tag for a resolved format.
 
     Googlevideo stream URLs tag which InnerTube client requested them in the
-    ``c=`` query parameter (e.g. ``IOS_PRODUCER``, ``TVHTML5_SIMPLY``).
+    ``c=`` query parameter (e.g. ``IOS_PRODUCER``, ``TVHTML5_SIMPLY``, ``WEB_REMIX``).
+    This is the InnerTube client-name, NOT yt-dlp's player_client key — see
+    :func:`ytdlp_client_for_url_tag` for the translation needed before using
+    it as an ``exclude_clients`` entry or a ``prefer_client`` value.
     """
     from urllib.parse import parse_qs, urlparse
 
     return parse_qs(urlparse(fmt.get("url", "")).query).get("c", ["?"])[0]
+
+
+def ytdlp_client_for_url_tag(url_tag: str) -> str | None:
+    """Translate a googlevideo ``c=`` tag to yt-dlp's ``player_client`` key.
+
+    YouTube's InnerTube client-name and yt-dlp's player_client key don't line
+    up by casefolding: the URL tag ``TVHTML5_SIMPLY`` is yt-dlp key
+    ``tv_simply``, ``WEB_REMIX`` is ``web_music``, etc. We walk
+    ``INNERTUBE_CLIENTS`` at runtime so new clients appear automatically as
+    yt-dlp adds them — the mapping lives inside each client's
+    ``INNERTUBE_CONTEXT.client.clientName``.
+
+    Returns the yt-dlp key, or ``None`` if no match is found (e.g. the yt-dlp
+    install has been rearranged, or the URL tag is unknown).
+    """
+    if not url_tag or url_tag == "?":
+        return None
+    try:
+        innertube_clients = _get_yt_dlp().extractor.youtube._base.INNERTUBE_CLIENTS
+    except (AttributeError, ImportError):
+        return None
+    target = url_tag.upper()
+    for key, cfg in innertube_clients.items():
+        client_name = (
+            ((cfg.get("INNERTUBE_CONTEXT") or {}).get("client") or {}).get("clientName")
+        )
+        if client_name and str(client_name).upper() == target:
+            return str(key)
+    return None
 
 
 # 1 MiB read window: big enough that we don't chat with googlevideo over every
@@ -362,6 +394,7 @@ async def stream_in_chunks(
     po_token_server_url: str | None = None,
     start_byte: int = 0,
     prefer_client: str | None = None,
+    on_client_change: Callable[[str], None] | None = None,
     logger: logging.Logger | None = None,
 ) -> AsyncGenerator[bytes]:
     """Yield the audio bytes of ``video_id`` with bounded ``Range`` requests.
@@ -385,6 +418,16 @@ async def stream_in_chunks(
     :param po_token_server_url: PO Token sidecar URL, passed through to re-extracts.
     :param start_byte: Byte offset to start the stream at. Callers that have a
         seek-in-seconds translate the time to bytes themselves (CBR assumption).
+    :param prefer_client: yt-dlp player_client to try first on any re-extract.
+        Usually the provider's probe-cached preferred client.
+    :param on_client_change: Optional callback invoked (exactly once per cascade)
+        with the yt-dlp player_client key of the client that ended up working,
+        after the first successful chunk from it. Lets the provider promote
+        that client to its persistent ``_preferred_client`` so the next
+        playback starts on a known-good client instead of re-walking the
+        cascade. Never called if no cascade was needed (the original client
+        worked), and never called with the client that was passed in as the
+        initial ``fmt``.
     :param logger: Optional provider logger; a module logger is used otherwise.
     """
     log = logger or _LOGGER
@@ -392,6 +435,16 @@ async def stream_in_chunks(
     current_fmt = fmt
     offset = start_byte
     total: int | None = None
+    did_cascade = False
+    change_reported = False
+
+    def _exclude(url_tag: str) -> None:
+        # excluded must hold yt-dlp keys, since that is what extract_stream_format
+        # filters its cascade against. The URL's c= tag is the InnerTube
+        # client-name (upper case, different spelling), not the yt-dlp key.
+        key = ytdlp_client_for_url_tag(url_tag)
+        excluded.add(key or url_tag)
+
     # First chunk also tells us the total size via Content-Range, which lets
     # us tell EOF from "connection dropped mid-chunk".
     while True:
@@ -403,12 +456,13 @@ async def stream_in_chunks(
                 if resp.status == 403:
                     # one of the CDN's "URL still signed, but not for you" cases.
                     # Re-extract with the next client and resume from this offset.
-                    excluded.add(picked_client_of(current_fmt))
+                    failing_tag = picked_client_of(current_fmt)
+                    _exclude(failing_tag)
                     log.warning(
                         "googlevideo 403 for %s on client %s at byte offset %d; "
                         "retrying with next player_client (excluded: %s)",
                         video_id,
-                        picked_client_of(current_fmt),
+                        failing_tag,
                         offset,
                         ", ".join(sorted(excluded)) or "none",
                     )
@@ -419,6 +473,7 @@ async def stream_in_chunks(
                         exclude_clients=tuple(excluded),
                         prefer_client=prefer_client,
                     )
+                    did_cascade = True
                     continue
                 resp.raise_for_status()
                 if total is None:
@@ -429,18 +484,33 @@ async def stream_in_chunks(
                             total = int(cr.rsplit("/", 1)[1])
                         except ValueError:
                             total = None
+                # Successful response after a cascade: the client we just got
+                # bytes from is the one the provider should prefer next time.
+                if did_cascade and not change_reported and on_client_change is not None:
+                    winner_tag = picked_client_of(current_fmt)
+                    winner_key = ytdlp_client_for_url_tag(winner_tag)
+                    if winner_key:
+                        try:
+                            on_client_change(winner_key)
+                        except Exception:  # noqa: BLE001 — never kill a stream on a callback bug
+                            log.exception(
+                                "on_client_change callback raised for %s; continuing stream",
+                                winner_key,
+                            )
+                        change_reported = True
                 async for chunk in resp.content.iter_chunked(64 * 1024):
                     yield chunk
                     offset += len(chunk)
-        except aiohttp.ClientError:
+        except aiohttp.ClientError as err:
             # Network wobble inside a chunk: re-request the same range with a
             # fresh URL, since the CDN may also have rotated edge servers.
             log.warning(
-                "chunk fetch failed for %s at byte offset %d; re-extracting",
+                "chunk fetch failed for %s at byte offset %d (%s); re-extracting",
                 video_id,
                 offset,
+                err.__class__.__name__,
             )
-            excluded.add(picked_client_of(current_fmt))
+            _exclude(picked_client_of(current_fmt))
             current_fmt = await extract_stream_format(
                 video_id,
                 quality=quality,
@@ -448,6 +518,7 @@ async def stream_in_chunks(
                 exclude_clients=tuple(excluded),
                 prefer_client=prefer_client,
             )
+            did_cascade = True
             continue
         if total is not None and offset >= total:
             return

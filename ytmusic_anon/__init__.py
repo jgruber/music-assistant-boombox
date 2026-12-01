@@ -733,6 +733,29 @@ class YTMusicAnonymous(MusicProvider):
             po_token_server_url=self.po_token_server_url or None,
             start_byte=start_byte,
             prefer_client=self._preferred_client,
+            on_client_change=self._promote_preferred_client,
             logger=self.logger,
         ):
             yield chunk
+
+    def _promote_preferred_client(self, client: str) -> None:
+        """Pin ``client`` as the preferred player_client for future playbacks.
+
+        Called by :func:`stream_in_chunks` after a mid-track 403 cascade
+        succeeds, with the yt-dlp key of the client that recovered the
+        stream. Writing it to :attr:`_preferred_client` makes the next
+        extraction start from the known-good client instead of re-walking
+        the hardcoded cascade and eating the same 403 round-trip.
+
+        No-op when the client is already the preferred one — common when the
+        probe set it minutes ago and a transient CDN hiccup triggered the
+        in-stream cascade anyway.
+        """
+        if client == self._preferred_client:
+            return
+        self.logger.info(
+            "promoting player_client %s to preferred (was %s) after in-stream recovery",
+            client,
+            self._preferred_client or "<none>",
+        )
+        self._preferred_client = client
